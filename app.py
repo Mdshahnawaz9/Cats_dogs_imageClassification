@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import cv2
 import joblib
 import numpy as np
 import pandas as pd
@@ -9,7 +10,9 @@ from skimage import exposure
 from skimage.feature import hog
 
 BASE = Path(__file__).parent
-MODEL_PATH = BASE / "models" / "HOG_knn.pkl"
+# new notebook saves HOG_model.pkl; the older notebook saved HOG_knn.pkl
+_candidates = [BASE / "models" / "HOG_model.pkl", BASE / "models" / "HOG_knn.pkl"]
+MODEL_PATH = next((p for p in _candidates if p.exists()), _candidates[0])
 CONFIG_PATH = BASE / "models" / "hog_config.pkl"
 
 CAT_COLOR = "#e0702b"
@@ -211,24 +214,49 @@ def load_image(file) -> Image.Image:
     return img.convert("RGB")
 
 
+def resize_img(img, size, mode):
+    """Same resize rules as the training notebook. size = (width, height)."""
+    h, w = img.shape[:2]
+    if mode == "auto":
+        interp = cv2.INTER_AREA if (w > size[0] or h > size[1]) else cv2.INTER_LINEAR
+    else:  # "linear" = settings of the older notebook (plain cv2.resize)
+        interp = cv2.INTER_LINEAR
+    return cv2.resize(img, size, interpolation=interp)
+
+
 def extract_hog(img: Image.Image, cfg: dict, visualize: bool = False):
-    """Same pipeline as training: grayscale -> resize -> HOG (settings from hog_config.pkl)."""
+    """Exactly the notebook's extract_features(): resize colour -> grayscale (uint8) -> HOG."""
     size = tuple(cfg["image_size"])
-    gray = np.asarray(img.convert("L").resize(size, Image.BILINEAR), dtype=np.float32) / 255.0
+    rgb = np.asarray(img.convert("RGB"), dtype=np.uint8)
+    small = resize_img(rgb, size, cfg.get("interpolation", "linear"))
+    gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)          # uint8, 0-255 like cv2.imread pipeline
     return hog(
         gray,
         orientations=cfg["orientations"],
         pixels_per_cell=tuple(cfg["pixels_per_cell"]),
         cells_per_block=tuple(cfg["cells_per_block"]),
         block_norm=cfg["block_norm"],
+        transform_sqrt=cfg.get("transform_sqrt", False),
         visualize=visualize,
     ), gray
 
 
+def describe_model(model):
+    """Short, human readable description of whatever classifier is inside the pipeline."""
+    last = list(model.named_steps.values())[-1]
+    kind = type(last).__name__
+    if kind == "KNeighborsClassifier":
+        return f"KNN (k={last.n_neighbors}, {last.metric})"
+    if kind == "SVC":
+        return f"SVM ({last.kernel}, C={last.C})"
+    if kind == "LogisticRegression":
+        return f"Logistic Regression (C={last.C})"
+    return kind
+
+
 def predict(img, model, cfg, class_names):
-    """Returns (label, probs{name: p}, neighbour_labels, mean_neighbour_distance, hog_vis)."""
-    result = extract_hog(img, cfg, visualize=True)
-    (features, hog_img), gray = result
+    """Returns (label, probs{name: p}, neighbour_labels or None, mean_neighbour_distance or None, hog_vis)."""
+    (features, hog_img), gray = extract_hog(img, cfg, visualize=True)
     features = features.reshape(1, -1)
 
     proba = model.predict_proba(features)[0]
@@ -236,11 +264,19 @@ def predict(img, model, cfg, class_names):
     probs = {class_names[int(c)]: float(p) for c, p in zip(classes, proba)}
     label = max(probs, key=probs.get)
 
-    # look inside the KNN step to show which neighbours voted
-    scaler, knn = model.named_steps["scaler"], model.named_steps["knn"]
-    dist, idx = knn.kneighbors(scaler.transform(features))
-    votes = [class_names[int(knn.classes_[knn._y[i]])] for i in idx[0]]
-    return label, probs, votes, float(dist[0].mean()), (hog_img, gray)
+    votes, mean_dist = None, None
+    if "knn" in model.named_steps:                      # only KNN has neighbours to show
+        try:
+            knn = model.named_steps["knn"]
+            x = features
+            for name, step in list(model.named_steps.items())[:-1]:
+                x = step.transform(x)
+            dist, idx = knn.kneighbors(x)
+            votes = [class_names[int(knn.classes_[knn._y[i]])] for i in idx[0]]
+            mean_dist = float(dist[0].mean())
+        except Exception:
+            votes, mean_dist = None, None
+    return label, probs, votes, mean_dist, (hog_img, gray)
 
 
 def hog_picture(hog_img):
@@ -284,7 +320,8 @@ if missing:
     st.stop()
 
 model, cfg = load_artifacts()
-knn = model.named_steps["knn"]
+clf_text = describe_model(model)
+is_knn = "knn" in model.named_steps
 
 # ----------------------------------------------------------------------------
 # Sidebar
@@ -302,16 +339,16 @@ with st.sidebar:
     )
     class_names = {0: "Cat", 1: "Dog"} if mapping.startswith("0 = Cat") else {0: "Dog", 1: "Cat"}
     show_hog = st.toggle("Show HOG feature view", value=True)
-    min_conf = st.slider("Low-confidence warning below", 0.34, 1.0, 0.67, 0.01,
-                         help="With k=3 neighbours, confidence is 33%, 67% or 100%.")
+    min_conf = st.slider("Low-confidence warning below", 0.5, 1.0, 0.67, 0.01,
+                         help="Show a warning when the model's confidence is lower than this value.")
     st.divider()
 
     st.markdown("### 🧠 Model")
     st.markdown(
         f"""
         - **Features:** HOG ({model.n_features_in_:,} values)
-        - **Scaler:** StandardScaler
-        - **Classifier:** KNN (k={knn.n_neighbors}, {knn.metric})
+        - **Pipeline:** {' → '.join(model.named_steps.keys())}
+        - **Classifier:** {clf_text}
         - **Input size:** {cfg['image_size'][0]}×{cfg['image_size'][1]} px
         """
     )
@@ -370,17 +407,21 @@ with tab_single:
             st.markdown(result_card(label, conf), unsafe_allow_html=True)
             st.markdown(prob_bar(probs.get("Cat", 0.0), probs.get("Dog", 0.0)), unsafe_allow_html=True)
             if conf < min_conf:
-                st.warning("The neighbours disagreed, so this prediction is less certain. "
-                           "Try a clearer, closer photo.")
+                st.warning("The model is not very sure about this one. "
+                           "Try a clearer, closer photo with the animal facing the camera.")
 
-            st.markdown("##### 🗳️ How the 3 nearest neighbours voted")
-            st.markdown(votes_html(votes), unsafe_allow_html=True)
-            st.write("")
+            if votes:
+                st.markdown(f"##### 🗳️ How the {len(votes)} nearest neighbours voted")
+                st.markdown(votes_html(votes), unsafe_allow_html=True)
+                st.write("")
 
             t1, t2, t3 = st.columns(3)
             t1.markdown(tile(f"{img.width}×{img.height}", "Original size"), unsafe_allow_html=True)
             t2.markdown(tile(f"{model.n_features_in_:,}", "HOG features"), unsafe_allow_html=True)
-            t3.markdown(tile(f"{mean_dist:.1f}", "Avg. distance"), unsafe_allow_html=True)
+            if mean_dist is not None:
+                t3.markdown(tile(f"{mean_dist:.1f}", "Avg. distance"), unsafe_allow_html=True)
+            else:
+                t3.markdown(tile(clf_text.split(" ")[0], "Classifier"), unsafe_allow_html=True)
 
         if show_hog:
             st.markdown("##### 👁️ What the model actually sees")
@@ -464,8 +505,10 @@ with tab_about:
         ("1️⃣", "Preprocess", f"Convert to grayscale and resize to {cfg['image_size'][0]}×{cfg['image_size'][1]} pixels."),
         ("2️⃣", "HOG features", f"Describe edge directions ({cfg['orientations']} orientations, "
                                f"{cfg['pixels_per_cell'][0]}×{cfg['pixels_per_cell'][1]} cells) → {model.n_features_in_:,} numbers."),
-        ("3️⃣", "Scale", "StandardScaler puts every feature on the same scale."),
-        ("4️⃣", "KNN vote", f"The {knn.n_neighbors} most similar training images vote: cat or dog."),
+        ("3️⃣", "Scale", "StandardScaler puts every feature on the same scale"
+                        + (" and PCA keeps the most informative directions." if "pca" in model.named_steps else ".")),
+        ("4️⃣", "Classify", (f"The {model.named_steps['knn'].n_neighbors} most similar training images vote: cat or dog."
+                            if is_knn else f"{clf_text} decides cat or dog and gives a confidence score.")),
     ]
     for col, (icon, title, text) in zip((s1, s2, s3, s4), steps):
         col.markdown(f'<div class="card"><h4>{icon} {title}</h4><p class="small">{text}</p></div>',
