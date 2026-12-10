@@ -5,3 +5,4 @@ pillow
 pandas
 joblib
 numpy
+opencv-python-headless
